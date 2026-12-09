@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ssh-remote": {
+      "command": "python3",
+      "args": ["__PLUGIN_ROOT__/ssh_remote/mcp_server.py"]
+    }
+  }
+}

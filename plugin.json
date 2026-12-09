@@ -1,0 +1,17 @@
+{
+  "name": "ssh-remote",
+  "displayName": "SSH Remote",
+  "version": "0.1.0",
+  "description": "Persistent SSH remote workspaces for Antigravity: after `remote connect`, run_command, read_file, write_file and edit_file run on the connected server.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Yutong Bian"
+  },
+  "homepage": "https://github.com/petrichor20211/agy-ssh-remote",
+  "repository": "https://github.com/petrichor20211/agy-ssh-remote",
+  "suggestedPrompts": [
+    "Connect to root@gpu-box -p 2202 and go to /srv/training",
+    "Find out why the last training run on the server failed and fix it",
+    "Forward port 7860 from the server and open the UI locally"
+  ]
+}
