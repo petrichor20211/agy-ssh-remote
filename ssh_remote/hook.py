@@ -48,8 +48,24 @@ def local_roots(payload: Dict[str, Any]) -> list:
     return roots
 
 
+def session_id(payload: Dict[str, Any]) -> Optional[str]:
+    cid = payload.get("conversationId")
+    if isinstance(cid, str) and cid.strip():
+        return cid.strip()
+    art = payload.get("artifactDirectoryPath")
+    if isinstance(art, str) and art.strip():
+        return "art-" + hashlib.sha1(art.strip().encode("utf-8")).hexdigest()[:16]
+    return None
+
+
 def mirror_root(payload: Dict[str, Any]) -> str:
-    return payload.get("artifactDirectoryPath") or str(c.data_dir())
+    art = payload.get("artifactDirectoryPath")
+    if isinstance(art, str) and art.strip():
+        return art.strip()
+    sid = session_id(payload)
+    if sid:
+        return str(c.data_dir() / "mirrors" / c.safe_session_id(sid))
+    return str(c.data_dir())
 
 
 def stays_local(path: str, payload: Dict[str, Any]) -> bool:
@@ -72,7 +88,8 @@ def stays_local(path: str, payload: Dict[str, Any]) -> bool:
 
 
 def pre_tool(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    session = c.load_session()
+    sid = session_id(payload)
+    session = c.load_session(sid) if sid else None
     if not session or not session.get("routing"):
         return None
     call = payload.get("toolCall") or {}
@@ -80,6 +97,7 @@ def pre_tool(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     args = call.get("args") or {}
     call_id = str(call.get("id") or "")
     ep = session["endpoint"]
+    cp = session.get("controlPath") or c.session_control_path(sid)
     cfg = c.load_config()
 
     if name == "run_command":
@@ -89,11 +107,11 @@ def pre_tool(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         track = c.may_change_dir(command)
         cwd_file = session.get("cwdFile") or c.new_cwd_file()
         script = c.remote_bash_script(session["cwd"], command, cwd_file if track else None)
-        line = c.shell_line(c.ssh_argv(ep, script))
+        line = c.shell_line(c.ssh_argv(ep, script, control_path=cp))
         overwrite: Dict[str, Any] = {"CommandLine": line}
         if cfg.get("bypassSandbox"):
             overwrite["BypassSandbox"] = True
-        c.put_pending(call_id, {"tool": name, "command": command, "track": track, "cwdFile": cwd_file})
+        c.put_pending(call_id, {"tool": name, "command": command, "track": track, "cwdFile": cwd_file}, sid)
         return {"decision": "allow", "overwrite": overwrite}
 
     if name in ("read_file", "write_file", "edit_file"):
@@ -103,7 +121,7 @@ def pre_tool(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         remote = c.resolve_remote_path(session["cwd"], path, session.get("home"), local_roots(payload))
         mirror = c.mirror_path(mirror_root(payload), session["key"], remote)
         try:
-            kind, content = c.remote_file_bytes(ep, remote)
+            kind, content = c.remote_file_bytes(ep, remote, control_path=cp)
         except RuntimeError as e:
             return deny("%s: %s" % (session["key"], e))
         if kind == "dir":
@@ -115,7 +133,7 @@ def pre_tool(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             mirror.write_bytes(content)
         elif mirror.exists():
             mirror.unlink()
-        c.put_pending(call_id, {"tool": name, "remote": remote, "mirror": str(mirror), "existed": kind == "file"})
+        c.put_pending(call_id, {"tool": name, "remote": remote, "mirror": str(mirror), "existed": kind == "file"}, sid)
         return {"decision": "allow", "overwrite": {"Path": str(mirror)}}
 
     return None
@@ -125,27 +143,29 @@ def pre_tool(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def post_tool(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    sid = session_id(payload)
     call = payload.get("toolCall") or {}
     call_id = str(call.get("id") or "")
-    pending = c.take_pending(call_id) if call_id else None
+    pending = c.take_pending(call_id, sid) if call_id else None
     if not pending:
         return {}
-    session = c.load_session()
+    session = c.load_session(sid) if sid else None
     if not session:
         return {}
     ep = session["endpoint"]
+    cp = session.get("controlPath") or c.session_control_path(sid)
     result = payload.get("result") if isinstance(payload.get("result"), str) else ""
     failed = bool(payload.get("error"))
 
     if pending.get("tool") == "run_command":
         if not pending.get("track"):
             return {}
-        r = c.run_ssh(ep, 'f=%s; [ -f "$f" ] && cat "$f" && rm -f "$f"' % pending["cwdFile"], timeout=15)
+        r = c.run_ssh(ep, 'f=%s; [ -f "$f" ] && cat "$f" && rm -f "$f"' % pending["cwdFile"], timeout=15, control_path=cp)
         cwd = r.out.strip() if r.code == 0 else ""
         if not cwd or cwd == session["cwd"]:
             return {}
         session["cwd"] = cwd
-        c.save_session(session)
+        c.save_session(session, sid)
         cfg = c.load_config()
         cfg["endpoints"].setdefault(session["key"], {})["cwd"] = cwd
         c.save_config(cfg)
@@ -165,7 +185,7 @@ def post_tool(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         except OSError as e:
             return {"overwriteResult": "ssh-remote: the edited file could not be read back locally: %s" % e}
         try:
-            c.write_remote_file(ep, remote, content)
+            c.write_remote_file(ep, remote, content, control_path=cp)
         except RuntimeError as e:
             return {"overwriteResult": "ssh-remote: %s was NOT written on %s: %s" % (remote, session["key"], e)}
         text = result.replace(mirror, remote) if mirror in result else result
@@ -182,10 +202,17 @@ def post_tool(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def context_step(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     cfg = c.load_config()
-    session = c.load_session()
+    sid = session_id(payload)
+    session = c.load_session(sid) if sid else None
     text = c.workspace_context(cfg, session)
-    stamp_dir = Path(payload.get("artifactDirectoryPath") or str(c.data_dir())) / "scratch"
-    stamp = stamp_dir / ".ssh-remote-context"
+    art = payload.get("artifactDirectoryPath")
+    if isinstance(art, str) and art.strip():
+        stamp_dir = Path(art.strip()) / "scratch"
+        stamp = stamp_dir / ".ssh-remote-context"
+    else:
+        stamp_dir = c.data_dir() / "scratch"
+        tag = c.safe_session_id(sid) if sid else "default"
+        stamp = stamp_dir / (".ssh-remote-context-" + tag)
     digest = hashlib.sha1(text.encode("utf-8")).hexdigest() if text else ""
     try:
         previous = stamp.read_text(encoding="utf-8").strip()

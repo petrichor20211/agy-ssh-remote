@@ -49,15 +49,15 @@ agent 用 `remote` 工具管理连接（MCP 服务器名 `ssh-remote_ssh-remote`
 
 - **run_command**：`PreToolUse` hook 把 `CommandLine` 改写成一条 `ssh` 命令，在远程 cwd 里用 `bash -lc` 执行，Antigravity 自己的超时、后台运行和输出处理照常工作。命令里的 `cd` 会带到后面的命令：包装脚本在服务器上把最终目录写进一个文件，`PostToolUse` hook 读回来。
 - **read_file / write_file / edit_file**：`PreToolUse` hook 把远程文件取到本地镜像（放在会话的 artifact 目录下），把 `Path` 指向镜像；写或改之后，`PostToolUse` hook 把镜像推回服务器，并把结果文本里的路径改成远程路径。本地工作区下的路径映射到远程 cwd；`~/.gemini` 下的路径（Antigravity 自己的数据）留在本地。
-- **连接**：所有调用共用一个 OpenSSH ControlMaster socket（`~/.ssh/agy-remote-%C`），每次调用都很快。连接断了，下一次调用会重新建立。
+- **连接**：同一会话里的调用共用该会话的 OpenSSH ControlMaster socket（`~/.ssh/agy-r-<hash8>-%C`），每次调用都很快，断开一个会话不会关掉另一个会话的隧道。连接断了，下一次调用会重新建立。
 - **上下文**：连接期间 `PreInvocation` hook 每次连接注入一条系统消息：工具在哪台服务器的哪个目录执行，加上全局记忆和（server 模式下）该服务器的记忆。
 - **审批**：被改写的调用返回 `decision: allow`，包装后的 `ssh` 命令不再弹审批。agent 在本地跑的其他命令仍走你的权限规则。
 
 ## 状态存在哪
 
-已保存的服务器、标签、默认目录、转发和记忆在 `~/.config/agy-ssh-remote/config.json`；当前连接在旁边的 `session.json`（用 `AGY_SSH_REMOTE_DATA` 改目录）。服务器记忆按 `user@host` 存，同一主机不同端口共用。不保存密码和密钥，只保存 `-i` 给出的路径。
+已保存的服务器、标签、默认目录、转发和记忆在 `~/.config/agy-ssh-remote/config.json`；各会话的当前连接在旁边的 `sessions/<id>.json`（用 `AGY_SSH_REMOTE_DATA` 改目录）。服务器记忆按 `user@host` 存，同一主机不同端口共用。不保存密码和密钥，只保存 `-i` 给出的路径。
 
-一台机器同一时间只有一个活动连接，本机所有 `agy` 会话共用。
+每个 `agy` 会话各自维护活动连接与 ControlMaster socket，并发会话互不干扰。
 
 ## 安全
 

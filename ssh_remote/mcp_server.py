@@ -5,6 +5,7 @@ subset of MCP that Antigravity needs (initialize, tools/list, tools/call,
 ping). State is shared with the hook through the files in common.data_dir().
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -56,14 +57,38 @@ class ToolError(Exception):
 # ----------------------------------------------------------------- actions
 
 
-def require_session() -> Dict[str, Any]:
-    s = c.load_session()
+def resolve_session_id(args: Dict[str, Any], meta: Optional[Dict[str, Any]] = None) -> str:
+    if isinstance(meta, dict):
+        cid = meta.get("antigravity.google/conversation_id")
+        if isinstance(cid, str) and cid.strip():
+            return cid.strip()
+    if isinstance(args, dict):
+        raw = args.get("_session")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    if isinstance(meta, dict):
+        art = meta.get("antigravity.google/artifacts_dir")
+        if isinstance(art, str) and art.strip():
+            return "art-" + hashlib.sha1(art.strip().encode("utf-8")).hexdigest()[:16]
+    env_sid = os.environ.get("AGY_SSH_REMOTE_SESSION")
+    if env_sid and env_sid.strip():
+        return env_sid.strip()
+    return "pid-%d" % os.getppid()
+
+
+def _control_path(s: Dict[str, Any], session_id: Optional[str]) -> str:
+    return s.get("controlPath") or c.session_control_path(session_id)
+
+
+def require_session(session_id: Optional[str] = None) -> Dict[str, Any]:
+    s = c.load_session(session_id)
     if not s:
         raise ToolError("Not connected. Use action connect with a target like 'root@host -p 22' first.")
     return s
 
 
-def connect(target: Optional[str], cwd: Optional[str] = None) -> str:
+def connect(target: Optional[str], cwd: Optional[str] = None, session_id: Optional[str] = None) -> str:
+    sid = session_id or resolve_session_id({})
     cfg = c.load_config()
     if target and target.strip():
         ep = c.parse_endpoint_key(target.strip()) or c.parse_target(target)
@@ -83,7 +108,8 @@ def connect(target: Optional[str], cwd: Optional[str] = None) -> str:
         goto = 'cd "$HOME"/' + c.q(target_dir[2:])
     else:
         goto = "cd " + c.q(target_dir)
-    r = c.run_ssh(ep, goto + " || exit 2\nprintf '%s\\n%s\\n' \"$HOME\" \"$PWD\"", timeout=30)
+    cp = c.session_control_path(sid)
+    r = c.run_ssh(ep, goto + " || exit 2\nprintf '%s\\n%s\\n' \"$HOME\" \"$PWD\"", timeout=30, control_path=cp)
     if r.code != 0:
         hint = ""
         if "Permission denied" in r.err:
@@ -99,43 +125,44 @@ def connect(target: Optional[str], cwd: Optional[str] = None) -> str:
         "routing": True,
         "forwards": [],
         "cwdFile": c.new_cwd_file(),
+        "controlPath": cp,
     }
     cfg["endpoints"][key] = dict(saved, identity=ep.get("identity"), cwd=pwd)
     cfg["active"] = key
     c.save_config(cfg)
-    c.save_session(session)
+    c.save_session(session, sid)
     text = "Connected to %s. Remote cwd: %s. run_command, read_file, write_file and edit_file now run on this server." % (
         c.label(session, cfg), pwd)
     mem = c.memory_text(cfg, session)
     return text + ("\n\n" + mem if mem else "")
 
 
-def disconnect() -> str:
-    s = c.load_session()
+def disconnect(session_id: Optional[str] = None) -> str:
+    s = c.load_session(session_id)
     if not s:
         return "Not connected."
-    c.run_ssh(s["endpoint"], None, extra=["-O", "exit"], timeout=10)
-    c.save_session(None)
+    c.run_ssh(s["endpoint"], None, extra=["-O", "exit"], timeout=10, control_path=_control_path(s, session_id))
+    c.save_session(None, session_id)
     return "Disconnected from %s. Tools run locally again." % s["key"]
 
 
-def change_dir(path: Optional[str]) -> str:
-    s = require_session()
+def change_dir(path: Optional[str], session_id: Optional[str] = None) -> str:
+    s = require_session(session_id)
     target = c.resolve_remote_path(s["cwd"], path or "~", s.get("home"))
-    r = c.run_ssh(s["endpoint"], "cd %s && pwd" % c.q(target))
+    r = c.run_ssh(s["endpoint"], "cd %s && pwd" % c.q(target), control_path=_control_path(s, session_id))
     if r.code != 0:
         raise ToolError(r.error())
     cwd = r.out.strip()
     s["cwd"] = cwd
-    c.save_session(s)
+    c.save_session(s, session_id)
     cfg = c.load_config()
     cfg["endpoints"].setdefault(s["key"], {})["cwd"] = cwd
     c.save_config(cfg)
     return "Remote cwd: " + cwd
 
 
-def status() -> str:
-    s = c.load_session()
+def status(session_id: Optional[str] = None) -> str:
+    s = c.load_session(session_id)
     cfg = c.load_config()
     if not s:
         return "Not connected; tools run locally." + ("\nGlobal memory:\n" + cfg["globalMemory"] if cfg.get("globalMemory") else "")
@@ -176,8 +203,8 @@ def show_config() -> str:
     return "\n".join(out)
 
 
-def set_note(text: str) -> str:
-    s = require_session()
+def set_note(text: str, session_id: Optional[str] = None) -> str:
+    s = require_session(session_id)
     cfg = c.load_config()
     note = None if text.strip() == "--clear" else (text.strip() or None)
     entry = cfg["endpoints"].setdefault(s["key"], {})
@@ -189,9 +216,9 @@ def set_note(text: str) -> str:
     return "Note for %s: %s" % (s["key"], note) if note else "Note cleared for %s." % s["key"]
 
 
-def memory(text: Optional[str], use_global: bool) -> str:
+def memory(text: Optional[str], use_global: bool, session_id: Optional[str] = None) -> str:
     cfg = c.load_config()
-    key = None if (use_global or c.memory_mode(cfg) == "global") else c.memory_key(require_session()["endpoint"])
+    key = None if (use_global or c.memory_mode(cfg) == "global") else c.memory_key(require_session(session_id)["endpoint"])
     name = "memory for %s" % key if key else "global memory"
     current = cfg["memories"].get(key) if key else cfg.get("globalMemory")
 
@@ -233,18 +260,19 @@ def set_memory_mode(mode: str) -> str:
         "Memory mode: server. Each server keeps its own memory; the global memory still applies on every server.")
 
 
-def forward(specs: List[str]) -> str:
-    s = require_session()
+def forward(specs: List[str], session_id: Optional[str] = None) -> str:
+    s = require_session(session_id)
     cfg = c.load_config()
     saved = cfg["endpoints"].get(s["key"], {})
     wanted = [c.parse_forward(x) for x in (specs or saved.get("forwards") or [])]
     if not wanted:
         raise ToolError("No forwards given or saved. Example: forward 7860:127.0.0.1:7860")
+    cp = _control_path(s, session_id)
     started: List[str] = []
     for spec in wanted:
         if spec in s.get("forwards", []):
             continue
-        r = c.run_ssh(s["endpoint"], None, extra=["-O", "forward", "-L", spec], timeout=15)
+        r = c.run_ssh(s["endpoint"], None, extra=["-O", "forward", "-L", spec], timeout=15, control_path=cp)
         if r.code != 0:
             raise ToolError("forward %s failed: %s" % (spec, r.error()))
         started.append(spec)
@@ -254,70 +282,77 @@ def forward(specs: List[str]) -> str:
         c.save_config(cfg)
     s["forwards"] = (s.get("forwards") or []) + started
     s["routing"] = False
-    c.save_session(s)
+    c.save_session(s, session_id)
     return "Forwarding %s (localhost -> %s). Tools now run locally; action 'on' routes them back." % (", ".join(s["forwards"]), s["key"])
 
 
-def unforward() -> str:
-    s = require_session()
+def unforward(session_id: Optional[str] = None) -> str:
+    s = require_session(session_id)
+    cp = _control_path(s, session_id)
     for spec in s.get("forwards") or []:
-        c.run_ssh(s["endpoint"], None, extra=["-O", "cancel", "-L", spec], timeout=15)
+        c.run_ssh(s["endpoint"], None, extra=["-O", "cancel", "-L", spec], timeout=15, control_path=cp)
     s["forwards"] = []
-    c.save_session(s)
+    c.save_session(s, session_id)
     return "Port forwards stopped."
 
 
-def route_on() -> str:
-    s = require_session()
+def route_on(session_id: Optional[str] = None) -> str:
+    s = require_session(session_id)
     s["routing"] = True
-    c.save_session(s)
+    c.save_session(s, session_id)
     return "Tools route to %s again (cwd %s)." % (s["key"], s["cwd"])
 
 
-def exec_command(command: str) -> str:
-    s = require_session()
+def exec_command(command: str, session_id: Optional[str] = None) -> str:
+    s = require_session(session_id)
     if not command.strip():
         raise ToolError("exec needs a command")
-    r = c.run_ssh(s["endpoint"], c.remote_bash_script(s["cwd"], command), timeout=120)
+    r = c.run_ssh(
+        s["endpoint"],
+        c.remote_bash_script(s["cwd"], command),
+        timeout=120,
+        control_path=_control_path(s, session_id),
+    )
     out = (r.out + ("\n[stderr]\n" + r.err if r.err else "")).rstrip()
     tail = "\n".join(out.split("\n")[-200:])
     return "$ %s\n%s%s" % (command, tail, "\n[exit %d]" % r.code if r.code else "")
 
 
-def reload() -> str:
-    s = require_session()
-    disconnect()
-    return connect(s["key"], s["cwd"])
+def reload(session_id: Optional[str] = None) -> str:
+    s = require_session(session_id)
+    disconnect(session_id)
+    return connect(s["key"], s["cwd"], session_id=session_id)
 
 
-def run_action(args: Dict[str, Any]) -> str:
+def run_action(args: Dict[str, Any], session_id: Optional[str] = None) -> str:
+    sid = session_id or resolve_session_id(args)
     action = args.get("action")
     if action == "connect":
-        return connect(args.get("target"))
+        return connect(args.get("target"), session_id=sid)
     if action == "status":
-        return status()
+        return status(sid)
     if action == "config":
         return show_config()
     if action == "cd":
-        return change_dir(args.get("path"))
+        return change_dir(args.get("path"), sid)
     if action == "exec":
-        return exec_command(args.get("command") or "")
+        return exec_command(args.get("command") or "", sid)
     if action == "off":
-        return disconnect()
+        return disconnect(sid)
     if action == "reload":
-        return reload()
+        return reload(sid)
     if action == "on":
-        return route_on()
+        return route_on(sid)
     if action == "note":
-        return set_note(args.get("text") or "")
+        return set_note(args.get("text") or "", sid)
     if action == "memory":
         if args.get("mode"):
             return set_memory_mode(args["mode"])
-        return memory(args.get("text"), bool(args.get("global")))
+        return memory(args.get("text"), bool(args.get("global")), sid)
     if action == "forward":
-        return forward(list(args.get("specs") or []))
+        return forward(list(args.get("specs") or []), sid)
     if action == "unforward":
-        return unforward()
+        return unforward(sid)
     raise ToolError("Unknown action %r. %s" % (action, USAGE))
 
 
@@ -356,7 +391,11 @@ def handle(msg: Dict[str, Any]) -> None:
             reply_error(msg_id, -32602, "unknown tool %r" % params.get("name"))
             return
         try:
-            text = run_action(params.get("arguments") or {})
+            raw_args = params.get("arguments")
+            args = raw_args if isinstance(raw_args, dict) else {}
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            sid = resolve_session_id(args, meta)
+            text = run_action(args, session_id=sid)
             reply(msg_id, {"content": [{"type": "text", "text": text}], "isError": False})
         except (ToolError, ValueError) as e:
             reply(msg_id, {"content": [{"type": "text", "text": "ssh-remote: %s" % e}], "isError": True})

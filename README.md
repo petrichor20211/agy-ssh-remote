@@ -49,15 +49,15 @@ The agent manages the connection with the `remote` tool (served as `remote` on t
 
 - **run_command**: a `PreToolUse` hook rewrites `CommandLine` into an `ssh` call that runs the command with `bash -lc` in the remote cwd, so Antigravity's own timeout, backgrounding and output handling keep working. A `cd` inside a command carries over to later commands: the wrapper writes the final directory to a file on the server, which the `PostToolUse` hook reads back.
 - **read_file / write_file / edit_file**: the `PreToolUse` hook fetches the remote file into a local mirror under the conversation's artifact directory and points `Path` at it; after a write or edit, the `PostToolUse` hook pushes the mirror back to the server and rewrites the result text to name the remote path. Paths under the local workspace are mapped onto the remote cwd; paths under `~/.gemini` (Antigravity's own data) stay local.
-- **Connection**: every call shares one OpenSSH ControlMaster socket (`~/.ssh/agy-remote-%C`), so each call is fast. If the connection drops, the next call opens a new one.
+- **Connection**: every call in a conversation shares that conversation's OpenSSH ControlMaster socket (`~/.ssh/agy-r-<hash8>-%C`), so each call is fast and closing one conversation does not drop another's tunnels. If the connection drops, the next call opens a new one.
 - **Context**: while you are connected, a `PreInvocation` hook injects a system message once per connection: which server and directory the tools run on, plus the global memory and, in the server memory mode, that server's memory.
 - **Approval**: the rewritten calls return `decision: allow`, so the wrapped `ssh` command is not shown for approval. Anything the agent runs locally still goes through your normal permission rules.
 
 ## Where state is kept
 
-Saved servers, notes, default directories, forwards and memories live in `~/.config/agy-ssh-remote/config.json`; the active connection in `session.json` next to it (override the directory with `AGY_SSH_REMOTE_DATA`). Server memory is keyed by `user@host`, so different ports on the same host share one memory. Passwords and keys are never stored; only the path given to `-i` is saved.
+Saved servers, notes, default directories, forwards and memories live in `~/.config/agy-ssh-remote/config.json`; each conversation's active connection lives in `sessions/<id>.json` next to it (override the directory with `AGY_SSH_REMOTE_DATA`). Server memory is keyed by `user@host`, so different ports on the same host share one memory. Passwords and keys are never stored; only the path given to `-i` is saved.
 
-One connection is active per machine: every `agy` conversation on the machine shares it.
+Each `agy` conversation keeps its own active connection and ControlMaster socket, so concurrent conversations stay independent.
 
 ## Security
 

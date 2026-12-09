@@ -5,18 +5,19 @@ An Antigravity (`agy`) plugin. It is the Antigravity port of `claude-ssh-remote`
 ## Layout
 
 - `plugin.json`, `hooks.json`, `mcp_config.template.json`: the plugin manifest, the lifecycle hooks and the MCP server entry. `install.sh` turns the template into `mcp_config.json` (gitignored) with the absolute path of the server script.
-- `ssh_remote/common.py`: state files, endpoint parsing, ssh argv, remote scripts, path mapping, context text. Pure helpers live here so tests can import them.
-- `ssh_remote/hook.py`: one entry point for every hook event; dispatches on `hookEventName`. `PreToolUse` rewrites `run_command` and the file tools, `PostToolUse` pushes edits back and fixes result text, `PreInvocation`/`SessionStart` inject the context once per change.
-- `ssh_remote/mcp_server.py`: zero-dependency stdio MCP server with the single `remote` tool.
+- `ssh_remote/common.py`: state files (`config.json`, `sessions/<id>.json`, `pending/`), endpoint parsing, ssh argv, remote scripts, path mapping, context text. Pure helpers live here so tests can import them.
+- `ssh_remote/hook.py`: one entry point for every hook event; dispatches on `hookEventName` and scopes session lookups by `conversationId` (with `artifactDirectoryPath` hash fallback). `PreToolUse` rewrites `run_command` and the file tools, `PostToolUse` pushes edits back and fixes result text, `PreInvocation`/`SessionStart` inject the context once per change.
+- `ssh_remote/mcp_server.py`: zero-dependency stdio MCP server with the single `remote` tool, keying each `tools/call` by `params._meta["antigravity.google/conversation_id"]`.
 - `skills/ssh/SKILL.md`: what the agent reads when it activates the skill. `rules/AGENTS.md`: the short always-on rule.
-- `tests/test_common.py`: `python3 -m unittest discover -s tests`. Must pass on Python 3.8 (`/usr/bin/python3`), which is what Antigravity may find on `PATH`.
+- `tests/`: `python3 -m unittest discover -s tests`. Must pass on Python 3.8 (`/usr/bin/python3`), which is what Antigravity may find on `PATH`.
 
-## Facts about Antigravity that this plugin relies on (measured 2026-12-08, agy 1.5.27)
+## Facts about Antigravity that this plugin relies on (measured 2026-12-08 and 2026-12-09, agy 1.5.27)
 
 - CLI tool names and args: `run_command{CommandLine, WaitMsBeforeAsync, toolSummary, Cwd?, BypassSandbox?}`, `read_file{Path}`, `write_file{Path, Content, Overwrite?}`, `edit_file{Path, Target, Replacement}`. MCP tools are called through `call_mcp_tool{ServerName, ToolName, Arguments}`; a plugin server `X` in plugin `P` is named `P_X`.
-- `PreToolUse` output `{"decision": "allow", "overwrite": {...}}` shallow-merges the overwrite into the args; the modified call executes and is what `PostToolUse` sees. Empty stdout is neutral.
+- `PreToolUse` output `{"decision": "allow", "overwrite": {...}}` shallow-merges the overwrite into the args; the modified call executes and is what `PostToolUse` sees. Empty stdout is neutral. `PreToolUse` also fires on `call_mcp_tool`, and `overwrite.Arguments` delivers extra keys without stripping against `TOOL["inputSchema"]`.
 - `PostToolUse` input includes `result` (the docs say it does not); `{"overwriteResult": "..."}` replaces it.
-- Hooks run with cwd = the directory holding `hooks.json`; they get `PLUGIN_ROOT` but state must not depend on env vars the MCP server might not share, so both use `~/.config/agy-ssh-remote`.
+- MCP `tools/call` `params._meta` includes `antigravity.google/conversation_id` and `antigravity.google/artifacts_dir`, matching `conversationId` and `artifactDirectoryPath` in hook payloads.
+- Hooks run with cwd = the directory holding `hooks.json`; they get `PLUGIN_ROOT`, while an MCP server spawned from `agy` inherits `ANTIGRAVITY_CONVERSATION_ID` from a parent shell if set. State therefore lives under `~/.config/agy-ssh-remote`, keyed per conversation from hook payloads and `tools/call` `params._meta` (never startup env vars).
 - `ssh` started from the MCP server must get its own stdin pipe: an inherited stdin is read by the ControlMaster and kills the JSON-RPC stream.
 - The agent reads `~/.gemini/antigravity-cli/mcp/<server>/<tool>.json` with `read_file` to learn MCP tool schemas; such paths must never be routed to the server.
 

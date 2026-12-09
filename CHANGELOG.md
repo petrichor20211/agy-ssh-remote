@@ -18,4 +18,4 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
-- None
+- Isolate active SSH sessions (`sessions/<conversation>.json`), pending tool state, and OpenSSH ControlMaster sockets (`~/.ssh/agy-r-<hash8>-%C`) per Antigravity conversation, and write JSON files atomically through PID+UUID temp files.

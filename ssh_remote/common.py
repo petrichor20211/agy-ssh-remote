@@ -5,6 +5,7 @@ without a running Antigravity. Nothing in this module prints to stdout: the
 hook and the MCP server own their protocols.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -35,6 +36,13 @@ def data_dir() -> Path:
     p = Path(d)
     p.mkdir(parents=True, exist_ok=True)
     (p / "pending").mkdir(exist_ok=True)
+    (p / "sessions").mkdir(exist_ok=True)
+    return p
+
+
+def sessions_dir() -> Path:
+    p = data_dir() / "sessions"
+    p.mkdir(parents=True, exist_ok=True)
     return p
 
 
@@ -47,10 +55,18 @@ def _read_json(path: Path, default: Any) -> Any:
 
 
 def _write_json(path: Path, value: Any) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        json.dump(value, f, indent=1, ensure_ascii=False)
-    os.replace(tmp, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name("%s.%d.%s.tmp" % (path.name, os.getpid(), uuid.uuid4().hex[:8]))
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(value, f, indent=1, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def load_config() -> Dict[str, Any]:
@@ -64,13 +80,56 @@ def save_config(cfg: Dict[str, Any]) -> None:
     _write_json(data_dir() / "config.json", cfg)
 
 
-def load_session() -> Optional[Dict[str, Any]]:
-    s = _read_json(data_dir() / "session.json", None)
+def safe_session_id(session_id: str) -> str:
+    raw = session_id.strip()
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", raw)[:120]
+    if safe in ("", ".", "..") or safe.startswith("."):
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16] if raw else "default"
+    return safe
+
+
+def session_path(session_id: Optional[str] = None) -> Path:
+    if isinstance(session_id, str) and session_id.strip():
+        name = safe_session_id(session_id) + ".json"
+    else:
+        name = "default.json"
+    return sessions_dir() / name
+
+
+def session_control_path(session_id: Optional[str] = None) -> str:
+    """Per-session OpenSSH ControlPath keeping expanded sun_path well under 100 bytes."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        return CONTROL_PATH
+    tag = hashlib.sha1(session_id.encode("utf-8")).hexdigest()[:8]
+    candidate = "~/.ssh/agy-r-%s-%%C" % tag
+    expanded = os.path.expanduser(candidate).replace("%C", "0" * 40)
+    if len(expanded.encode("utf-8")) < 92:
+        return candidate
+    for base in (os.environ.get("XDG_RUNTIME_DIR"), "/tmp/agy-ssh-%d" % os.getuid()):
+        if not base:
+            continue
+        alt = os.path.join(base.rstrip("/"), "agy-r-%s-%%C" % tag)
+        if len(alt.replace("%C", "0" * 40).encode("utf-8")) < 92:
+            if base.startswith("/tmp/"):
+                try:
+                    os.makedirs(base, mode=0o700, exist_ok=True)
+                    if os.stat(base).st_uid == os.getuid():
+                        os.chmod(base, 0o700)
+                        return alt
+                except OSError:
+                    continue
+            else:
+                return alt
+    return candidate
+
+
+def load_session(session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    s = _read_json(session_path(session_id), None)
     return s if isinstance(s, dict) and s.get("key") else None
 
 
-def save_session(session: Optional[Dict[str, Any]]) -> None:
-    path = data_dir() / "session.json"
+def save_session(session: Optional[Dict[str, Any]], session_id: Optional[str] = None) -> None:
+    path = session_path(session_id)
     if session is None:
         try:
             path.unlink()
@@ -80,17 +139,19 @@ def save_session(session: Optional[Dict[str, Any]]) -> None:
     _write_json(path, session)
 
 
-def pending_path(tool_call_id: str) -> Path:
+def pending_path(tool_call_id: str, session_id: Optional[str] = None) -> Path:
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", tool_call_id)[:120] or "unknown"
+    if isinstance(session_id, str) and session_id.strip():
+        return data_dir() / "pending" / safe_session_id(session_id) / (safe + ".json")
     return data_dir() / "pending" / (safe + ".json")
 
 
-def put_pending(tool_call_id: str, value: Dict[str, Any]) -> None:
-    _write_json(pending_path(tool_call_id), value)
+def put_pending(tool_call_id: str, value: Dict[str, Any], session_id: Optional[str] = None) -> None:
+    _write_json(pending_path(tool_call_id, session_id), value)
 
 
-def take_pending(tool_call_id: str) -> Optional[Dict[str, Any]]:
-    path = pending_path(tool_call_id)
+def take_pending(tool_call_id: str, session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    path = pending_path(tool_call_id, session_id)
     value = _read_json(path, None)
     try:
         path.unlink()
@@ -194,8 +255,14 @@ def q(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
-def ssh_argv(ep: Dict[str, Any], script: Optional[str] = None, extra: Optional[List[str]] = None) -> List[str]:
+def ssh_argv(
+    ep: Dict[str, Any],
+    script: Optional[str] = None,
+    extra: Optional[List[str]] = None,
+    control_path: Optional[str] = None,
+) -> List[str]:
     """The ssh argv that runs `script` with bash on the server over a shared master."""
+    cp = control_path or CONTROL_PATH
     argv = [
         "ssh",
         "-p", str(ep["port"]),
@@ -205,7 +272,7 @@ def ssh_argv(ep: Dict[str, Any], script: Optional[str] = None, extra: Optional[L
         "-o", "ServerAliveCountMax=4",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ControlMaster=auto",
-        "-o", "ControlPath=" + CONTROL_PATH,
+        "-o", "ControlPath=" + cp,
         "-o", "ControlPersist=yes",
     ]
     if ep.get("identity"):
@@ -320,11 +387,18 @@ class SshResult:
 
 
 def run_ssh(ep: Dict[str, Any], script: Optional[str], stdin: Optional[bytes] = None,
-            timeout: int = DEFAULT_TIMEOUT, extra: Optional[List[str]] = None) -> SshResult:
+            timeout: int = DEFAULT_TIMEOUT, extra: Optional[List[str]] = None,
+            control_path: Optional[str] = None) -> SshResult:
+    cp = control_path or CONTROL_PATH
+    if cp.startswith("~/.ssh/"):
+        try:
+            Path("~/.ssh").expanduser().mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError:
+            pass
     # stdin is always a pipe we own: an inherited stdin would be read by ssh and by the
     # ControlMaster it leaves behind, which eats the MCP server's JSON-RPC stream.
     try:
-        r = subprocess.run(ssh_argv(ep, script, extra), input=stdin if stdin is not None else b"",
+        r = subprocess.run(ssh_argv(ep, script, extra, control_path=cp), input=stdin if stdin is not None else b"",
                            capture_output=True, timeout=timeout, stdin=None)
     except subprocess.TimeoutExpired:
         return SshResult(124, b"", b"ssh timed out after %ds" % timeout)
@@ -333,7 +407,7 @@ def run_ssh(ep: Dict[str, Any], script: Optional[str], stdin: Optional[bytes] = 
     return SshResult(r.returncode, r.stdout, r.stderr)
 
 
-def remote_file_bytes(ep: Dict[str, Any], path: str) -> Tuple[str, bytes]:
+def remote_file_bytes(ep: Dict[str, Any], path: str, control_path: Optional[str] = None) -> Tuple[str, bytes]:
     """Returns ("file", content), ("missing", b""), ("dir", b"") or raises with the ssh error."""
     script = (
         "f=%s\n"
@@ -344,7 +418,7 @@ def remote_file_bytes(ep: Dict[str, Any], path: str) -> Tuple[str, bytes]:
         '[ "$size" -le %d ] || { echo "File too large for the remote file tools ($size bytes); use run_command." >&2; exit 4; }\n'
         'printf F; cat -- "$f"'
     ) % (q(path), MAX_FILE_BYTES)
-    r = run_ssh(ep, script)
+    r = run_ssh(ep, script, control_path=control_path)
     if r.code != 0:
         raise RuntimeError(r.error())
     tag = r.out_bytes[:1]
@@ -355,9 +429,9 @@ def remote_file_bytes(ep: Dict[str, Any], path: str) -> Tuple[str, bytes]:
     return "file", r.out_bytes[1:]
 
 
-def write_remote_file(ep: Dict[str, Any], path: str, content: bytes) -> None:
+def write_remote_file(ep: Dict[str, Any], path: str, content: bytes, control_path: Optional[str] = None) -> None:
     script = 'f=%s\nmkdir -p -- "$(dirname -- "$f")" && cat > "$f"' % q(path)
-    r = run_ssh(ep, script, stdin=content)
+    r = run_ssh(ep, script, stdin=content, control_path=control_path)
     if r.code != 0:
         raise RuntimeError("write failed: " + r.error())
 
