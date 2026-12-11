@@ -127,10 +127,17 @@ def connect(target: Optional[str], cwd: Optional[str] = None, session_id: Option
         "cwdFile": c.new_cwd_file(),
         "controlPath": cp,
     }
-    cfg["endpoints"][key] = dict(saved, identity=ep.get("identity"), cwd=pwd)
-    cfg["active"] = key
-    c.save_config(cfg)
+    def _update(locked_cfg: Dict[str, Any]) -> None:
+        saved_now = locked_cfg["endpoints"].get(key, {})
+        locked_cfg["endpoints"][key] = dict(saved_now, identity=ep.get("identity"), cwd=pwd)
+        locked_cfg["active"] = key
+
+    cfg = c.update_config(_update)
     c.save_session(session, sid)
+    try:
+        c.prune_stale_pending()
+    except OSError:
+        pass
     text = "Connected to %s. Remote cwd: %s. run_command, read_file, write_file and edit_file now run on this server." % (
         c.label(session, cfg), pwd)
     mem = c.memory_text(cfg, session)
@@ -143,6 +150,10 @@ def disconnect(session_id: Optional[str] = None) -> str:
         return "Not connected."
     c.run_ssh(s["endpoint"], None, extra=["-O", "exit"], timeout=10, control_path=_control_path(s, session_id))
     c.save_session(None, session_id)
+    try:
+        c.prune_stale_pending()
+    except OSError:
+        pass
     return "Disconnected from %s. Tools run locally again." % s["key"]
 
 
@@ -155,9 +166,7 @@ def change_dir(path: Optional[str], session_id: Optional[str] = None) -> str:
     cwd = r.out.strip()
     s["cwd"] = cwd
     c.save_session(s, session_id)
-    cfg = c.load_config()
-    cfg["endpoints"].setdefault(s["key"], {})["cwd"] = cwd
-    c.save_config(cfg)
+    c.update_config(lambda cfg: cfg["endpoints"].setdefault(s["key"], {}).__setitem__("cwd", cwd))
     return "Remote cwd: " + cwd
 
 
@@ -205,55 +214,65 @@ def show_config() -> str:
 
 def set_note(text: str, session_id: Optional[str] = None) -> str:
     s = require_session(session_id)
-    cfg = c.load_config()
     note = None if text.strip() == "--clear" else (text.strip() or None)
-    entry = cfg["endpoints"].setdefault(s["key"], {})
-    if note:
-        entry["note"] = note
-    else:
-        entry.pop("note", None)
-    c.save_config(cfg)
+
+    def _update(locked_cfg: Dict[str, Any]) -> None:
+        entry = locked_cfg["endpoints"].setdefault(s["key"], {})
+        if note:
+            entry["note"] = note
+        else:
+            entry.pop("note", None)
+
+    c.update_config(_update)
     return "Note for %s: %s" % (s["key"], note) if note else "Note cleared for %s." % s["key"]
 
 
 def memory(text: Optional[str], use_global: bool, session_id: Optional[str] = None) -> str:
     cfg = c.load_config()
-    key = None if (use_global or c.memory_mode(cfg) == "global") else c.memory_key(require_session(session_id)["endpoint"])
+    ep = None if (use_global or c.memory_mode(cfg) == "global") else require_session(session_id)["endpoint"]
+    key = None if ep is None else c.memory_key(ep)
     name = "memory for %s" % key if key else "global memory"
-    current = cfg["memories"].get(key) if key else cfg.get("globalMemory")
-
-    def put(value: Optional[str]) -> None:
-        if key is None:
-            if value:
-                cfg["globalMemory"] = value
-            else:
-                cfg.pop("globalMemory", None)
-        elif value:
-            cfg["memories"][key] = value
-        else:
-            cfg["memories"].pop(key, None)
 
     if text is None or not text.strip():
+        current = cfg["memories"].get(key) if key else cfg.get("globalMemory")
         return "%s:\n%s" % (name.capitalize(), current) if current else "No %s." % name
-    if text.strip() == "--clear":
-        put(None)
-        c.save_config(cfg)
-        return "%s cleared." % name.capitalize()
-    add = text.strip()
-    if current and current.endswith(add):
-        return "%s already ends with that." % name.capitalize()
-    value = (current + "\n" + add) if current else add
-    put(value)
-    c.save_config(cfg)
-    return "%s:\n%s" % (name.capitalize(), value)
+
+    result_holder: Dict[str, str] = {}
+
+    def _update(locked_cfg: Dict[str, Any]) -> None:
+        current = locked_cfg["memories"].get(key) if key else locked_cfg.get("globalMemory")
+
+        def put(value: Optional[str]) -> None:
+            if key is None:
+                if value:
+                    locked_cfg["globalMemory"] = value
+                else:
+                    locked_cfg.pop("globalMemory", None)
+            elif value:
+                locked_cfg["memories"][key] = value
+            else:
+                locked_cfg["memories"].pop(key, None)
+
+        if text.strip() == "--clear":
+            put(None)
+            result_holder["msg"] = "%s cleared." % name.capitalize()
+            return
+        add = text.strip()
+        if current and current.endswith(add):
+            result_holder["msg"] = "%s already ends with that." % name.capitalize()
+            return
+        value = (current + "\n" + add) if current else add
+        put(value)
+        result_holder["msg"] = "%s:\n%s" % (name.capitalize(), value)
+
+    c.update_config(_update)
+    return result_holder["msg"]
 
 
 def set_memory_mode(mode: str) -> str:
-    cfg = c.load_config()
     if mode not in ("global", "server"):
         raise ToolError("memory mode must be global or server")
-    cfg["memoryMode"] = mode
-    c.save_config(cfg)
+    cfg = c.update_config(lambda locked_cfg: locked_cfg.__setitem__("memoryMode", mode))
     unused = list(cfg["memories"])
     note = " Server memories kept but not used in this mode: %s." % ", ".join(unused) if unused and mode == "global" else ""
     return ("Memory mode: global. Every server reads and writes the global memory." + note) if mode == "global" else (
@@ -277,9 +296,11 @@ def forward(specs: List[str], session_id: Optional[str] = None) -> str:
             raise ToolError("forward %s failed: %s" % (spec, r.error()))
         started.append(spec)
     if specs:
-        entry = cfg["endpoints"].setdefault(s["key"], {})
-        entry["forwards"] = sorted(set((entry.get("forwards") or []) + wanted))
-        c.save_config(cfg)
+        def _update_forwards(locked_cfg: Dict[str, Any]) -> None:
+            entry = locked_cfg["endpoints"].setdefault(s["key"], {})
+            entry["forwards"] = sorted(set((entry.get("forwards") or []) + wanted))
+
+        c.update_config(_update_forwards)
     s["forwards"] = (s.get("forwards") or []) + started
     s["routing"] = False
     c.save_session(s, session_id)

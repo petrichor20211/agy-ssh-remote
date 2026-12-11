@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -116,6 +117,51 @@ class SessionStorageTests(_TempDataTestCase):
         self.assertEqual(errors, [])
         leftovers = [p.name for p in self.data_dir.iterdir() if p.name.endswith(".tmp")]
         self.assertEqual(leftovers, [])
+
+    def test_update_config_concurrent_preserves_all_keys(self):
+        errors = []
+
+        def worker(tid):
+            try:
+                for i in range(10):
+                    key = "u%d@h%d:22" % (tid, i)
+                    c.update_config(lambda cfg, k=key: cfg["endpoints"].__setitem__(k, {"cwd": "/srv/" + k}))
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        cfg = c.load_config()
+        self.assertEqual(len(cfg["endpoints"]), 40)
+
+    def test_prune_stale_pending(self):
+        pending_root = c.data_dir() / "pending"
+        pending_root.mkdir(parents=True, exist_ok=True)
+        legacy_old = pending_root / "call_old.json"
+        legacy_old.write_text("{}", encoding="utf-8")
+        old_dir = pending_root / "conv-old"
+        old_dir.mkdir()
+        sub_old = old_dir / "call_1.json"
+        sub_old.write_text("{}", encoding="utf-8")
+        fresh_dir = pending_root / "conv-fresh"
+        fresh_dir.mkdir()
+        sub_fresh = fresh_dir / "call_2.json"
+        sub_fresh.write_text("{}", encoding="utf-8")
+
+        stale_ts = time.time() - 7200
+        os.utime(legacy_old, (stale_ts, stale_ts))
+        os.utime(sub_old, (stale_ts, stale_ts))
+
+        removed = c.prune_stale_pending(max_age_seconds=3600)
+        self.assertEqual(removed, 2)
+        self.assertFalse(legacy_old.exists())
+        self.assertFalse(old_dir.exists())
+        self.assertTrue(sub_fresh.exists())
 
 
 class HookIsolationTests(_TempDataTestCase):

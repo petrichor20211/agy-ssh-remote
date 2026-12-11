@@ -71,15 +71,24 @@ def mirror_root(payload: Dict[str, Any]) -> str:
 def stays_local(path: str, payload: Dict[str, Any]) -> bool:
     """Paths that belong to the agent itself, never to the project: Antigravity's own
     data (tool schemas, transcripts, artifacts) and this plugin's mirror and state."""
+    if not path:
+        return False
+    home = os.path.expanduser("~")
+    norm_path = os.path.normpath(os.path.expanduser(path))
     roots = [
-        os.path.join(os.path.expanduser("~"), ".gemini"),
+        os.path.join(home, ".gemini"),
+        os.path.join(home, ".agents"),
+        os.path.join(home, ".orca"),
+        os.path.join(home, ".orca-remote"),
+        os.path.join(home, ".claude"),
+        os.path.join(home, ".pi"),
         payload.get("artifactDirectoryPath") or "",
         payload.get("transcriptPath") or "",
         str(c.data_dir()),
     ]
     for root in roots:
-        root = root.rstrip("/")
-        if root and (path == root or path.startswith(root + "/")):
+        norm_root = os.path.normpath(os.path.expanduser(root)).rstrip("/") if root else ""
+        if norm_root and (norm_path == norm_root or norm_path.startswith(norm_root + "/")):
             return True
     return False
 
@@ -166,9 +175,7 @@ def post_tool(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             return {}
         session["cwd"] = cwd
         c.save_session(session, sid)
-        cfg = c.load_config()
-        cfg["endpoints"].setdefault(session["key"], {})["cwd"] = cwd
-        c.save_config(cfg)
+        c.update_config(lambda cfg: cfg["endpoints"].setdefault(session["key"], {}).__setitem__("cwd", cwd))
         return {"overwriteResult": result + "\n[ssh-remote] Remote cwd is now %s." % cwd}
 
     remote = pending.get("remote", "")

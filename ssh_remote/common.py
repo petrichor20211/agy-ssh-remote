@@ -5,15 +5,17 @@ without a running Antigravity. Nothing in this module prints to stdout: the
 hook and the MCP server own their protocols.
 """
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shlex
 import subprocess
+import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 CONTROL_PATH = "~/.ssh/agy-remote-%C"
 DEFAULT_TIMEOUT = 60
@@ -78,6 +80,20 @@ def load_config() -> Dict[str, Any]:
 
 def save_config(cfg: Dict[str, Any]) -> None:
     _write_json(data_dir() / "config.json", cfg)
+
+
+def update_config(mutator: Callable[[Dict[str, Any]], Any]) -> Dict[str, Any]:
+    """Atomically read-modify-write config.json under an exclusive file lock."""
+    lock_path = data_dir() / "config.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            cfg = load_config()
+            mutator(cfg)
+            save_config(cfg)
+            return cfg
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def safe_session_id(session_id: str) -> str:
@@ -158,6 +174,39 @@ def take_pending(tool_call_id: str, session_id: Optional[str] = None) -> Optiona
     except OSError:
         pass
     return value if isinstance(value, dict) else None
+
+
+def prune_stale_pending(max_age_seconds: int = 86400) -> int:
+    """Remove stale pending tool records older than `max_age_seconds` and empty session subdirs."""
+    root = data_dir() / "pending"
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if entry.is_file():
+                if entry.suffix == ".json" and entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+                    removed += 1
+            elif entry.is_dir():
+                for sub in list(entry.iterdir()):
+                    try:
+                        if sub.is_file() and sub.suffix == ".json" and sub.stat().st_mtime < cutoff:
+                            sub.unlink()
+                            removed += 1
+                    except OSError:
+                        pass
+                try:
+                    if not any(entry.iterdir()):
+                        entry.rmdir()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return removed
 
 
 # ----------------------------------------------------------------- endpoints
@@ -273,7 +322,7 @@ def ssh_argv(
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ControlMaster=auto",
         "-o", "ControlPath=" + cp,
-        "-o", "ControlPersist=yes",
+        "-o", "ControlPersist=" + (os.environ.get("AGY_SSH_REMOTE_CONTROL_PERSIST") or "10m"),
     ]
     if ep.get("identity"):
         argv += ["-i", ep["identity"], "-o", "IdentitiesOnly=yes"]

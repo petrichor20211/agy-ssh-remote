@@ -66,7 +66,18 @@ class Shell(unittest.TestCase):
         argv = c.ssh_argv({"user": "u", "host": "h", "port": 2202, "identity": "/k", "jump": "j"}, "pwd")
         self.assertEqual(argv[:3], ["ssh", "-p", "2202"])
         self.assertIn("-J", argv)
+        self.assertIn("ControlPersist=10m", argv)
         self.assertEqual(argv[-2:], ["u@h", "bash -lc 'pwd'"])
+        old = os.environ.get("AGY_SSH_REMOTE_CONTROL_PERSIST")
+        try:
+            os.environ["AGY_SSH_REMOTE_CONTROL_PERSIST"] = "5m"
+            argv2 = c.ssh_argv({"user": "u", "host": "h", "port": 22}, "pwd")
+            self.assertIn("ControlPersist=5m", argv2)
+        finally:
+            if old is None:
+                os.environ.pop("AGY_SSH_REMOTE_CONTROL_PERSIST", None)
+            else:
+                os.environ["AGY_SSH_REMOTE_CONTROL_PERSIST"] = old
 
     def test_forward(self):
         self.assertEqual(c.parse_forward("7860:127.0.0.1:7860"), "7860:127.0.0.1:7860")
@@ -92,7 +103,13 @@ class HookLocalPaths(unittest.TestCase):
         home = os.path.expanduser("~")
         payload = {"artifactDirectoryPath": "/art/x"}
         self.assertTrue(hook.stays_local(home + "/.gemini/antigravity-cli/mcp/s/remote.json", payload))
+        self.assertTrue(hook.stays_local(home + "/.orca/agy-sessions/abc/mcp/ssh-remote_ssh-remote/remote.json", payload))
+        self.assertTrue(hook.stays_local(home + "/.agents/skills/lark-doc/SKILL.md", payload))
+        self.assertTrue(hook.stays_local(home + "/.orca-remote/x", payload))
+        self.assertTrue(hook.stays_local(home + "/.claude/x", payload))
+        self.assertTrue(hook.stays_local(home + "/.pi/x", payload))
         self.assertTrue(hook.stays_local("/art/x/scratch/a", payload))
+        self.assertFalse(hook.stays_local(home + "/orca/workspaces/sglang-omni/amphionlive/README.md", payload))
         self.assertFalse(hook.stays_local("/srv/app/a.py", payload))
 
 
